@@ -189,6 +189,21 @@ pub struct MergeArgs<'a> {
     /// source too. `None`: every `METADATA_FIELDS` entry (the square and
     /// wide covers only when named).
     pub fields: Option<&'a [String]>,
+    /// Called with a field no candidate fills and the source its value came from: `true`
+    /// empties it ("Replace everything" drops what a source that is off, or that no longer has
+    /// the game or the field, gave). A value set by hand always stays. `None`: every value stays.
+    pub stale: Option<&'a dyn Fn(&str, &str) -> bool>,
+}
+
+/// Empties `field` of `next` when [`MergeArgs::stale`] says its value is stale.
+fn drop_stale(next: &mut CollectionGameMetadata, stale: Option<&dyn Fn(&str, &str) -> bool>, field: &str) {
+    let Some(stale) = stale else { return };
+    let Some(source) = next.field_sources.get(field) else { return };
+    if source == "manual" || !has_field_value(Some(next), field) || !stale(field, source) {
+        return;
+    }
+    clear_field(next, field);
+    next.field_sources.shift_remove(field);
 }
 
 /// `mergeMetadata`.
@@ -236,12 +251,16 @@ pub fn merge_metadata(args: MergeArgs<'_>) -> CollectionGameMetadata {
                 .filter_map(|s| by_source.get(s).map(|md| (*s, *md)))
                 .filter(|(_, md)| !md.age_ratings.is_empty())
                 .collect();
-            if let Some((first, _)) = rated.first() {
-                let merged = age_rating::merge(rated.iter().map(|(_, md)| md.age_ratings.as_slice()));
-                write_field(&mut next, field, FieldValue::AgeRatings(merged), first);
+            match rated.first() {
+                Some((first, _)) => {
+                    let merged = age_rating::merge(rated.iter().map(|(_, md)| md.age_ratings.as_slice()));
+                    write_field(&mut next, field, FieldValue::AgeRatings(merged), first);
+                }
+                None => drop_stale(&mut next, args.stale, field),
             }
             continue;
         }
+        let mut filled = false;
         for source in order {
             if source == "manual" {
                 continue;
@@ -252,8 +271,12 @@ pub fn merge_metadata(args: MergeArgs<'_>) -> CollectionGameMetadata {
             }
             if let Some(value) = read_field(candidate, field) {
                 write_field(&mut next, field, value, source);
+                filled = true;
             }
             break;
+        }
+        if !filled {
+            drop_stale(&mut next, args.stale, field);
         }
     }
 
@@ -340,6 +363,7 @@ mod tests {
             preserve_manual: preserve,
             field_picks: picks,
             fields: None,
+            stale: None,
         })
     }
 
@@ -475,12 +499,54 @@ mod tests {
             preserve_manual: false,
             field_picks: Some(&picks),
             fields: Some(&fields),
+            stale: None,
         });
         assert_eq!((out.description.as_deref(), out.cover_url.as_deref(), out.logo_url.as_deref()), (None, None, None));
         assert!(out.genres.is_empty() && out.age_ratings.is_empty());
         assert!(cleared.iter().all(|f| out.field_sources[*f] == "manual"));
         let again = merge(Some(&out), &cands, &pr, false, true, None);
         assert!(again.description.is_none() && again.age_ratings.is_empty() && again.cover_url.is_none());
+    }
+
+    #[test]
+    fn a_stale_value_no_candidate_fills_is_emptied_unless_set_by_hand() {
+        let current = md(|m| {
+            m.series = Some("Wrong".into());
+            m.field_sources.insert("series".into(), "launchbox".into());
+            m.publishers = vec!["Wrong Pub".into()];
+            m.field_sources.insert("publishers".into(), "launchbox".into());
+            m.themes = vec!["Mine".into()];
+            m.field_sources.insert("themes".into(), "manual".into());
+            m.genres = vec!["Kept".into()];
+            m.field_sources.insert("genres".into(), "igdb".into());
+        });
+        let steam = md(|m| m.publishers = vec!["Right Pub".into()]);
+        let pr = priority();
+        let cands = [MergeCandidate { source: "steam", metadata: &steam }];
+        let off = |_: &str, source: &str| source == "launchbox";
+        let run = |stale: Option<&dyn Fn(&str, &str) -> bool>| {
+            merge_metadata(MergeArgs {
+                app_name: "a",
+                runner: "sideload",
+                current: Some(&current),
+                candidates: &cands,
+                priority: &pr,
+                overwrite_existing: true,
+                preserve_manual: false,
+                field_picks: None,
+                fields: None,
+                stale,
+            })
+        };
+
+        let out = run(Some(&off));
+        assert!(out.series.is_none() && !out.field_sources.contains_key("series"));
+        assert_eq!((out.publishers.as_slice(), out.field_sources["publishers"].as_str()), (["Right Pub".to_string()].as_slice(), "steam"));
+        assert_eq!(out.themes, ["Mine"], "a hand edit stays");
+        assert_eq!(out.genres, ["Kept"], "a source the rule keeps");
+
+        let out = run(None);
+        assert_eq!((out.series.as_deref(), out.field_sources["series"].as_str()), (Some("Wrong"), "launchbox"));
     }
 
     #[test]
@@ -508,6 +574,7 @@ mod tests {
             preserve_manual: false,
             field_picks: None,
             fields: Some(&fields),
+            stale: None,
         });
         assert_eq!(out.description.as_deref(), Some("igdb"));
         assert_eq!((out.genres.as_slice(), out.field_sources["genres"].as_str()), (["Old".to_string()].as_slice(), "steam"));

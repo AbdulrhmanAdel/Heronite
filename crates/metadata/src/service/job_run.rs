@@ -23,10 +23,10 @@ use crate::job::{FieldChange, GameOutcome, GameResult, JobKind, NoChangeReason, 
 use crate::merge::{has_field_value, read_field};
 use crate::record;
 use crate::review::ReviewEntry;
-use crate::sources::{extra_fields, ids, is_on};
+use crate::sources::{extra_fields, ids, is_field_on, is_on, SourceRegistry};
 use crate::steam_tags;
 use crate::store::{as_runner, get_all_game_metadata, get_game_metadata, upsert_game_metadata};
-use crate::types::{ArtKind, BulkArgs, BulkItem, BulkProgress, BulkState, MetadataApplyArgs};
+use crate::types::{ArtKind, BulkArgs, BulkItem, BulkProgress, BulkState, MetadataApplyArgs, MetadataCandidate, NotAsked, SourceAnswer};
 use crate::util::{blank_metadata, now_ms};
 
 type Records = anyhow::Result<IndexMap<String, CollectionGameMetadata>>;
@@ -84,8 +84,42 @@ fn changed_fields(
             rewritten.contains(f)
                 || ((has_field_value(before, f) || has_field_value(Some(after), f)) && read_field(before, f) != read_field(Some(after), f))
         })
-        .map(|f| FieldChange { field: f.to_string(), source: after.field_sources.get(*f).cloned().unwrap_or_default() })
+        .map(|f| FieldChange {
+            field: f.to_string(),
+            source: after.field_sources.get(*f).cloned().unwrap_or_default(),
+            emptied: has_field_value(before, f) && !has_field_value(Some(after), f),
+        })
         .collect()
+}
+
+/// "Replace everything": whether the value `source` gave `field` no longer holds, so the field
+/// is emptied when no source fills it now. It goes when the source is off (or that field of
+/// it), or when it found the game and has nothing for the field, found another game, did not
+/// find it, or is not for it (unlinked). It stays while the source may still have it: it did
+/// not answer, waits for a key or a download, was left out of this update, or is not a source
+/// (an import, a removed extension).
+fn stale_value(
+    settings: &MetadataSettings,
+    sources: &SourceRegistry,
+    answers: &IndexMap<String, SourceAnswer>,
+    used: &[MetadataCandidate],
+    field: &str,
+    source: &str,
+) -> bool {
+    if sources.get(source).is_none() {
+        return false;
+    }
+    if !is_on(settings, source) || !is_field_on(settings, source, field) || used.iter().any(|c| c.source == source) {
+        return true;
+    }
+    matches!(
+        answers.get(source),
+        Some(
+            SourceAnswer::NotFound
+                | SourceAnswer::Found { .. }
+                | SourceAnswer::NotAsked { why: NotAsked::Off | NotAsked::NotForThisGame | NotAsked::NotLinked }
+        )
+    )
 }
 
 impl MetadataService {
@@ -173,7 +207,9 @@ impl MetadataService {
                 self.publish(&mut p, on_progress);
                 let (result, error) = self.job_game(&plan, game, &mut known, &mut undo, &tags);
                 match &result.outcome {
-                    GameOutcome::Updated | GameOutcome::NoChange(NoChangeReason::NothingNew) => p.updated += 1,
+                    GameOutcome::Updated | GameOutcome::NoChange(NoChangeReason::NothingNew | NoChangeReason::SourceMissed) => {
+                        p.updated += 1
+                    }
                     GameOutcome::NoChange(_) | GameOutcome::Skipped(_) | GameOutcome::ToReview(_) => p.skipped += 1,
                     GameOutcome::NotFound | GameOutcome::Offline | GameOutcome::Failed(_) => p.failed += 1,
                 }
@@ -264,10 +300,11 @@ impl MetadataService {
         let all_locked = stored.is_some_and(|c| !plan.fillable.is_empty() && plan.fillable.iter().all(|f| record::is_locked(c, f)));
         let steam_id = tag_steam_id(game, stored);
         let tag_asked = steam_id.as_ref().is_some_and(|i| tags.asked.contains(i));
-        let tag_change = steam_id
-            .as_ref()
-            .filter(|i| tags.changed.contains(*i))
-            .map(|_| FieldChange { field: extra_fields::STEAM_TAGS.to_owned(), source: ids::STEAM_TAGS.to_owned() });
+        let tag_change = steam_id.as_ref().filter(|i| tags.changed.contains(*i)).map(|_| FieldChange {
+            field: extra_fields::STEAM_TAGS.to_owned(),
+            source: ids::STEAM_TAGS.to_owned(),
+            emptied: false,
+        });
         let ask = match plan.mode {
             None => Some(Ask { fields: plan.only_fields.clone(), full: plan.full }),
             Some(UpdateMode::Fill) => {
@@ -332,7 +369,7 @@ impl MetadataService {
             Err(e) => return Details::failed(game, format!("{e:#}")),
         };
         let gathered = self.gather(&args);
-        let Gathered { candidates, offline, asked, sources, .. } = &gathered;
+        let Gathered { candidates, offline, asked, sources, answers, .. } = &gathered;
         let mut write = |md: CollectionGameMetadata, pictures, undo: &mut UndoLog| -> anyhow::Result<CollectionGameMetadata> {
             let saved = upsert_game_metadata(&self.paths, md)?;
             undo.record(key.to_owned(), before.clone(), saved.clone(), pictures);
@@ -388,7 +425,10 @@ impl MetadataService {
                 Err(e) => Details::failed(game, format!("{e:#}")),
             };
         }
-        let proposed = self.propose(sources, &args, before.as_ref(), &decision.used);
+        let settings = self.metadata_settings();
+        let stale_of = |field: &str, source: &str| stale_value(&settings, sources, answers, &decision.used, field, source);
+        let stale = (plan.mode == Some(UpdateMode::Replace)).then_some(&stale_of as &dyn Fn(&str, &str) -> bool);
+        let proposed = self.propose_with(sources, &args, before.as_ref(), &decision.used, stale);
         let kept = (!pictures.is_empty()).then(|| undo.pictures_before(&self.paths, runner, &game.app_name));
         let saved = self.persist_chosen_images(proposed, plan.download, &pictures);
         let pictures = kept.map(|p| p.after(&self.paths));
@@ -401,7 +441,11 @@ impl MetadataService {
                     Err(e) => log::warn!("review queue: {e:#}"),
                 }
                 let changes = changed_fields(before.as_ref(), &saved, &plan.fields, &rewritten);
-                let outcome = if changes.is_empty() { GameOutcome::NoChange(NoChangeReason::NothingNew) } else { GameOutcome::Updated };
+                let outcome = match (changes.is_empty(), gathered.missed(ask.fields.as_deref())) {
+                    (false, _) => GameOutcome::Updated,
+                    (true, false) => GameOutcome::NoChange(NoChangeReason::NothingNew),
+                    (true, true) => GameOutcome::NoChange(NoChangeReason::SourceMissed),
+                };
                 Details { outcome, changes, error: None }
             }
             Err(e) => Details::failed(game, format!("{e:#}")),

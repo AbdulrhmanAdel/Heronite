@@ -83,6 +83,10 @@ pub struct FieldChange {
     /// A [`bulk_fields`] id.
     pub field: String,
     pub source: String,
+    /// The field had a value and is empty now ("Replace everything" took away what no source
+    /// has any more); `source` is then empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub emptied: bool,
 }
 
 /// What a job did with one game. The UI words each one.
@@ -104,6 +108,8 @@ pub enum NoChangeReason {
     NothingMissing,
     NothingNew,
     Locked,
+    /// Nothing changed, and a source that could have had something new did not answer.
+    SourceMissed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

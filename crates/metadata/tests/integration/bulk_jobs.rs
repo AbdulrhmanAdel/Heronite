@@ -176,6 +176,78 @@ fn each_mode_on_empty_source_filled_and_hand_edited_fields() {
     assert_eq!(change.source, "igdb");
 }
 
+/// #669: "Replace everything" empties what came from a source that is off now (or no longer
+/// has the game), keeps a hand edit no source replaces and what a source waiting for its key
+/// gave; "Refresh" still keeps all of it.
+#[test]
+fn replace_empties_what_no_source_that_is_on_has() {
+    let s = setup();
+    s.svc.set_source_enabled("igdb", false).unwrap();
+    s.svc.set_source_enabled("launchbox", false).unwrap();
+    let stale = |logo_source: &str| {
+        let mut md = mixed_portal();
+        md.themes = vec!["Mine".into()];
+        md.field_sources.insert("themes".into(), "manual".into());
+        md.series = Some("The Bridge Curse".into());
+        md.field_sources.insert("series".into(), "igdb".into());
+        md.game_modes = vec!["Co-op".into()];
+        md.field_sources.insert("gameModes".into(), "gamedb".into());
+        md.logo_url = Some("https://example.invalid/the-bridge-curse-2.png".into());
+        md.field_sources.insert("logo".into(), logo_source.into());
+        md
+    };
+    let job = |m: UpdateMode, logo_source: &str| {
+        put(&s.paths, &stale(logo_source));
+        let done = run(&s.svc, BulkArgs::update(vec![portal()], m, None, None));
+        (done.results[0].clone(), get(&s.svc, "steam_620").unwrap())
+    };
+
+    let (r, md) = job(UpdateMode::Replace, "launchbox");
+    assert_eq!(r.outcome, GameOutcome::Updated);
+    assert!(md.series.is_none() && md.game_modes.is_empty() && md.logo_url.is_none(), "{md:?}");
+    assert!(["series", "gameModes", "logo"].iter().all(|f| !md.field_sources.contains_key(*f)));
+    assert_eq!((md.themes.as_slice(), md.field_sources["themes"].as_str()), (["Mine".to_string()].as_slice(), "manual"));
+    let emptied: Vec<&str> = r.changes.iter().filter(|c| c.emptied).map(|c| c.field.as_str()).collect();
+    assert_eq!(emptied, ["gameModes", "series", "logo"]);
+    assert!(r.changes.iter().filter(|c| c.emptied).all(|c| c.source.is_empty()));
+    assert!(r.changes.iter().any(|c| c.field == "description" && c.source == "steam" && !c.emptied));
+
+    let (r, md) = job(UpdateMode::Replace, "steamgriddb");
+    assert_eq!(md.logo_url.as_deref(), Some("https://example.invalid/the-bridge-curse-2.png"), "SteamGridDB waits for its key");
+    assert!(!r.changes.iter().any(|c| c.field == "logo"));
+
+    let (_, md) = job(UpdateMode::Refresh, "launchbox");
+    assert_eq!(md.series.as_deref(), Some("The Bridge Curse"));
+    assert_eq!(md.game_modes, ["Co-op"]);
+    assert!(md.logo_url.is_some());
+}
+
+/// #669: a Steam that throttles (429) did not answer. "Replace everything" keeps what it gave,
+/// and a game nothing changed in says a source missed instead of "nothing new".
+#[test]
+fn a_throttled_source_keeps_its_values_and_its_games_say_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(|req: &Req| match req.path() {
+        "/steam/api/appdetails" => Resp::status(429),
+        p if p.starts_with("/img/") => Resp::image(png()),
+        _ => Resp::status(404),
+    });
+    let paths = make_root(dir.path(), &server.base);
+    let svc = MetadataService::with_endpoints(paths.clone(), server.endpoints());
+    svc.set_source_option("steam", "byName", heronite_metadata::sources::OptionValue::Switch(false)).unwrap();
+    svc.set_source_enabled("igdb", false).unwrap();
+    put(&paths, &mixed_portal());
+
+    run(&svc, BulkArgs::update(vec![portal()], UpdateMode::Replace, None, None));
+    let md = get(&svc, "steam_620").unwrap();
+    assert_eq!((md.genres.as_slice(), md.field_sources["genres"].as_str()), (["Old".to_string()].as_slice(), "steam"));
+    assert_eq!(md.description.as_deref(), Some("hand text"));
+
+    let again = run(&svc, BulkArgs::update(vec![portal()], UpdateMode::Replace, None, None));
+    assert_eq!(again.results[0].outcome, GameOutcome::NoChange(NoChangeReason::SourceMissed));
+    assert_eq!(get(&svc, "steam_620").unwrap().genres, ["Old"]);
+}
+
 #[test]
 fn undo_after_replace_and_after_a_later_hand_edit() {
     let s = setup();

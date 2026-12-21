@@ -200,7 +200,8 @@ fn fetch_details(http: &Http, steam_app_id: &str, language: &str) -> Lookup<Stea
             }
             Err(e) => {
                 log::warn!("Steam appdetails failed for {steam_app_id} ({lang}): {e}");
-                if crate::http::is_unreachable(&e) {
+                // A Steam that throttles or fails (429, 5xx) could not say either: not "no such app".
+                if matches!(Lookup::<()>::from_error(&e), Lookup::Unreachable) {
                     return Lookup::Unreachable;
                 }
             }

@@ -44,10 +44,11 @@ impl<T> Lookup<T> {
         }
     }
 
-    /// A provider failure: transport errors are `Unreachable`, the rest
-    /// (bad status, bad JSON) count as an answer without data.
+    /// A provider failure: transport errors and a server that throttles or fails (429, 5xx:
+    /// it could not say) are `Unreachable`, the rest (another bad status, bad JSON) count as an
+    /// answer without data.
     pub fn from_error(err: &anyhow::Error) -> Self {
-        if crate::http::is_unreachable(err) {
+        if crate::http::is_unreachable(err) || crate::http::busy_for(err).is_some() {
             Self::Unreachable
         } else {
             Self::NotFound

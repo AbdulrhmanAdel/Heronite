@@ -26,6 +26,8 @@ pub(super) struct Gathered {
     pub(super) sources: Arc<SourceRegistry>,
     /// The online sources asked that did not answer (offline, or throttled).
     pub(super) unreachable: Vec<String>,
+    /// What every source answered, each source once (`states` has only the rows the dialog shows).
+    pub(super) answers: IndexMap<String, SourceAnswer>,
 }
 
 impl Gathered {
@@ -339,6 +341,7 @@ impl MetadataService {
             lookups_done.iter().filter(|(d, _, l)| d.network && matches!(l, Lookup::Unreachable)).map(|(d, _, _)| d.id.clone()).collect();
         let mut candidates = Vec::new();
         let mut states = Vec::new();
+        let mut every = IndexMap::new();
         for (d, why, lookup) in lookups_done {
             let answer = match lookup {
                 Lookup::Found(c) => {
@@ -356,6 +359,7 @@ impl MetadataService {
                     }),
                 },
             };
+            every.insert(d.id.clone(), answer.clone());
             // A source of pictures the user can pick a game in (SteamGridDB) has its row too, to
             // change or unlink its game, while the fields asked are some it fills (#527).
             let row =
@@ -364,7 +368,7 @@ impl MetadataService {
                 states.push(SourceState { source: d.id.clone(), answer });
             }
         }
-        Gathered { candidates, offline, asked: any_asked, states, sources: registry.clone(), unreachable }
+        Gathered { candidates, offline, asked: any_asked, states, sources: registry.clone(), unreachable, answers: every }
     }
 
     fn ask<'a>(
